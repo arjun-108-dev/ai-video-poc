@@ -1,0 +1,131 @@
+import { NextResponse } from "next/server";
+import path from "node:path";
+import { ReelPlanSchema } from "@/lib/schemas";
+import type { StoredImage } from "@/lib/store";
+import {
+  createJob,
+  type Job,
+  type ShotState,
+} from "@/lib/jobs";
+import { newId, readImageMeta, incrementPixazoUsage } from "@/lib/store";
+import { submitImageToVideo } from "@/lib/providers";
+
+export const runtime = "nodejs";
+export const maxDuration = 120;
+
+const MOCK_VIDEO = process.env.MOCK_VIDEO !== "false";
+const MOCK_CLIP_NAMES = ["mock-shot-1.mp4", "mock-shot-2.mp4", "mock-shot-3.mp4"];
+
+export async function POST(request: Request) {
+  try {
+    const body = (await request.json()) as { imageIds?: string[]; plan?: unknown; provider?: string };
+    const providerOverride = body.provider;
+    const imageIds = body.imageIds ?? [];
+    const planResult = ReelPlanSchema.safeParse(body.plan);
+    if (imageIds.length === 0 || !planResult.success) {
+      return NextResponse.json(
+        { error: "imageIds and a valid plan are required" },
+        { status: 400 },
+      );
+    }
+    const plan = planResult.data;
+
+    if (MOCK_VIDEO) {
+      const jobId = newId();
+      const shots: ShotState[] = plan.shots.map((shot, i) => ({
+        shotId: shot.id,
+        status: "completed",
+        clipPath: path.join(
+          process.cwd(),
+          "public",
+          "mocks",
+          MOCK_CLIP_NAMES[i % MOCK_CLIP_NAMES.length],
+        ),
+      }));
+      const job: Job = {
+        id: jobId,
+        mode: "mock",
+        createdAt: new Date().toISOString(),
+        plan,
+        imageIds,
+        shots,
+        lastPolledAt: Date.now(),
+      };
+      await createJob(job);
+      return NextResponse.json({ jobId, mode: "mock" }, { status: 201 });
+    }
+
+    const metas: (StoredImage | null)[] = await Promise.all(
+      imageIds.map((id) => readImageMeta(id)),
+    );
+    for (let i = 0; i < metas.length; i++) {
+      if (!metas[i]?.remoteUrl) {
+        return NextResponse.json(
+          {
+            error: `Image ${i} has no public URL. Configure Supabase so uploads get a signed URL for the video API.`,
+          },
+          { status: 400 },
+        );
+      }
+    }
+
+    const jobId = newId();
+    const shots: ShotState[] = plan.shots.map((shot) => ({
+      shotId: shot.id,
+      status: "pending" as const,
+    }));
+
+    const job: Job = {
+      id: jobId,
+      mode: "real",
+      createdAt: new Date().toISOString(),
+      plan,
+      imageIds,
+      shots,
+      lastPolledAt: Date.now(),
+      provider: providerOverride ?? process.env.VIDEO_PROVIDER ?? "pixazo",
+    };
+
+    let submitted = 0;
+    try {
+      for (let i = 0; i < plan.shots.length; i++) {
+        const shot = plan.shots[i];
+        const imageUrl = metas[shot.sourceImageIndex]!.remoteUrl!;
+        const result = await submitImageToVideo(
+          {
+            prompt: shot.prompt,
+            imageUrl,
+            duration: shot.duration,
+            cameraMotion: shot.cameraMotion,
+          },
+          providerOverride,
+        );
+        shots[i] = {
+          ...shots[i],
+          status: "queued",
+          requestId: result.requestId,
+          mediaUrl: (result as { pollingUrl?: string }).pollingUrl,
+        };
+        submitted++;
+      }
+    } catch (err) {
+      job.error =
+        err instanceof Error
+          ? `Submitted ${submitted}/${plan.shots.length} shots before failing: ${err.message}`
+          : "Submission failed";
+    }
+
+    await incrementPixazoUsage(submitted);
+    await createJob(job);
+    return NextResponse.json(
+      { jobId, mode: "real", submitted, total: plan.shots.length },
+      { status: 201 },
+    );
+  } catch (err) {
+    console.error(err);
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Generation failed to start" },
+      { status: 500 },
+    );
+  }
+}
