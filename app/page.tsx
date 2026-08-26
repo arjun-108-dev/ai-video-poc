@@ -19,9 +19,11 @@ type Usage = {
   estimatedLimit: number;
   mockVideo: boolean;
   videoProvider: string;
+  activeProvider?: string;
   supabaseConfigured: boolean;
   gemmaConfigured: boolean;
   novaiConfigured?: boolean;
+  ltxgpuConfigured?: boolean;
 };
 
 type Step = "upload" | "configure" | "review" | "generating" | "result";
@@ -51,7 +53,7 @@ export default function Home() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
-  const [videoProvider, setVideoProvider] = useState<"novai" | "pixazo">("novai");
+  const [videoProvider, setVideoProvider] = useState<"novai" | "pixazo" | "ltxgpu">("novai");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -328,7 +330,7 @@ export default function Home() {
             </p>
             <div className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
               <label className="mb-2 block text-sm font-medium text-zinc-300">Video provider</label>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-3">
                 <button
                   type="button"
                   onClick={() => setVideoProvider("novai")}
@@ -343,11 +345,25 @@ export default function Home() {
                   className={`rounded-xl border p-3 text-left text-sm font-medium transition-colors ${videoProvider === "pixazo" ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"}`}
                 >
                   <div className="font-semibold">Pixazo LTX-Video</div>
-                  <div className="text-xs opacity-70">ltx-video/v1/image-to-video · 9:16</div>
+                  <div className="text-xs opacity-70">ltx-video · 9:16</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVideoProvider("ltxgpu")}
+                  className={`rounded-xl border p-3 text-left text-sm font-medium transition-colors ${videoProvider === "ltxgpu" ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"}`}
+                >
+                  <div className="font-semibold">Self-hosted LTX 2.5</div>
+                  <div className="text-xs opacity-70">RTX Pro 6000 · 96GB · 6006</div>
                 </button>
               </div>
               <p className="mt-2 text-xs text-zinc-500">
-                Current: {videoProvider === "novai" ? "NovAI (free)" : "Pixazo ltx-video (paid, needs wallet)"} — switch anytime before Approve.
+                {videoProvider === "ltxgpu"
+                  ? usage?.ltxgpuConfigured
+                    ? "Self-hosted LTX 2.5 on JarvisLabs (ensure instance is Running; check /health)."
+                    : "Self-hosted selected but JARVISLABS_VIDEO_URL is not set — set it in .env.local."
+                  : videoProvider === "novai"
+                    ? "NovAI (free) — switch anytime before Approve."
+                    : "Pixazo ltx-video (paid) — switch anytime before Approve."}
               </p>
             </div>
             <ParamPanel params={params} onChange={setParams} />

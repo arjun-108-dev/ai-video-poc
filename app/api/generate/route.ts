@@ -9,9 +9,10 @@ import {
 } from "@/lib/jobs";
 import { newId, readImageMeta, incrementPixazoUsage } from "@/lib/store";
 import { submitImageToVideo } from "@/lib/providers";
+import { OUTPUT_BUCKET, getPresignedPutUrl, isStorageConfigured } from "@/lib/storage";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const maxDuration = 600;
 
 const MOCK_VIDEO = process.env.MOCK_VIDEO !== "false";
 const MOCK_CLIP_NAMES = ["mock-shot-1.mp4", "mock-shot-2.mp4", "mock-shot-3.mp4"];
@@ -70,9 +71,23 @@ export async function POST(request: Request) {
     }
 
     const jobId = newId();
-    const shots: ShotState[] = plan.shots.map((shot) => ({
+    // For ltxgpu: pre-create clip S3 keys + presigned PUTs so GPU *pushes* instead of Next.js pulling from /media
+    const usePush = (providerOverride ?? process.env.VIDEO_PROVIDER ?? "pixazo").toLowerCase() === "ltxgpu" && isStorageConfigured() && !MOCK_VIDEO;
+    const presignedPuts: (string | null)[] = [];
+    const clipKeys: string[] = [];
+    if (usePush) {
+      for (let i = 0; i < plan.shots.length; i++) {
+        const key = `clips/${jobId}/${plan.shots[i].id}.mp4`;
+        clipKeys.push(key);
+        const put = await getPresignedPutUrl(OUTPUT_BUCKET, key, "video/mp4", 60 * 60 * 2);
+        presignedPuts.push(put);
+        if (!put) console.warn(`[generate] failed to create presigned PUT for ${key} — will fallback to pull`);
+      }
+    }
+    const shots: ShotState[] = plan.shots.map((shot, i) => ({
       shotId: shot.id,
       status: "pending" as const,
+      clipKey: clipKeys[i],
     }));
 
     const job: Job = {
@@ -91,12 +106,14 @@ export async function POST(request: Request) {
       for (let i = 0; i < plan.shots.length; i++) {
         const shot = plan.shots[i];
         const imageUrl = metas[shot.sourceImageIndex]!.remoteUrl!;
+        const uploadUrl = presignedPuts[i] ?? undefined;
         const result = await submitImageToVideo(
           {
             prompt: shot.prompt,
             imageUrl,
             duration: shot.duration,
             cameraMotion: shot.cameraMotion,
+            uploadUrl,
           },
           providerOverride,
         );
@@ -106,6 +123,8 @@ export async function POST(request: Request) {
           requestId: result.requestId,
           mediaUrl: (result as { pollingUrl?: string }).pollingUrl,
         };
+        // If we have a PUT url, the final mediaUrl after completion will be s3://... — keep clipKey
+        if (uploadUrl) shots[i].clipKey = clipKeys[i];
         submitted++;
       }
     } catch (err) {

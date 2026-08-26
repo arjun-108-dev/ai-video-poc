@@ -8,6 +8,7 @@ export type ShotState = {
   requestId?: string;
   mediaUrl?: string;
   clipPath?: string;
+  clipKey?: string;
   error?: string;
 };
 
@@ -22,6 +23,7 @@ export type Job = {
   error?: string;
   lastPolledAt?: number;
   provider?: string;
+  gatewayUrl?: string;
 };
 
 export async function createJob(job: Job) {

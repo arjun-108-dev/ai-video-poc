@@ -37,6 +37,17 @@ yarn-error.log*
 # vercel
 .vercel
 
+# control-plane (uv)
+control-plane/.venv/
+control-plane/.python-version
+control-plane/state.json
+control-plane/uv.lock
+# vm storage
+.home/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+
+__pycache__

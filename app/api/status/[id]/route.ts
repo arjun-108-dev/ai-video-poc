@@ -28,7 +28,7 @@ export async function GET(
         pending.map(async (shot) => {
           if (!shot.requestId) return;
           try {
-            const result = await checkStatus(shot.requestId, job!.provider);
+            const result = await checkStatus(shot.requestId, job!.provider, job!.gatewayUrl);
             await updateJob(id, (j: Job) => {
               const target = j.shots.find((s) => s.shotId === shot.shotId);
               if (!target) return;
@@ -47,7 +47,11 @@ export async function GET(
           }
         }),
       );
-      job = (await getJob(id))!;
+      const refetched = await getJob(id);
+      if (!refetched) {
+        return NextResponse.json({ error: "Job not found" }, { status: 404 });
+      }
+      job = refetched;
     }
 
     const newlyDone = job.shots.filter((s) => s.status === "completed" && s.mediaUrl && !s.clipPath);
@@ -63,14 +67,18 @@ export async function GET(
         console.error("clip download failed", shot.shotId, err);
       }
     }
-    job = (await getJob(id))!;
+    {
+      const refetched2 = await getJob(id);
+      if (refetched2) job = refetched2;
+    }
 
     if (job.shots.some((s) => s.status === "error")) {
       const errors = job.shots.filter((s) => s.status === "error");
       await updateJob(id, (j) => {
         j.error = `${errors.length} shot(s) failed: ${errors.map((s) => s.error).join("; ")}`;
       });
-      job = (await getJob(id))!;
+      const refetched3 = await getJob(id);
+      if (refetched3) job = refetched3;
     }
   }
 

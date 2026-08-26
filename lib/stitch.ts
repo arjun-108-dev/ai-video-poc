@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { EXPORTS_DIR, CLIPS_DIR, ensureDirs } from "./store";
+import { downloadFromBucket, parseS3Url } from "./storage";
 
 const FFMPEG = process.env.FFMPEG_PATH ?? "ffmpeg";
 const TRANSITION_SEC = 0.5;
@@ -25,11 +26,123 @@ function run(args: string[]): Promise<void> {
 
 export async function downloadClip(url: string, dest: string) {
   await fs.mkdir(path.dirname(dest), { recursive: true });
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`clip download failed (${res.status})`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  await fs.writeFile(dest, buf);
-  return dest;
+
+  // Push flow: GPU PUTs to S3 and returns s3://bucket/key — download via SDK (no VM fetch, no Cloudflare)
+  if (url.startsWith("s3://")) {
+    const parsed = parseS3Url(url);
+    if (!parsed) throw new Error(`invalid s3 url: ${url}`);
+    // Retry S3 GET (file may not be fully consistent for ~1s after PUT)
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await downloadFromBucket(parsed.bucket, parsed.key, dest);
+        return dest;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`s3 download retry ${attempt + 1}/3 for ${url}: ${msg}`);
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`s3 download failed for ${url}`);
+  }
+
+  // Build candidates: proxied URL first (always reachable), direct IP second
+  // as optional fallback. Previously we did the opposite — direct first —
+  // which caused UND_ERR_CONNECT_TIMEOUT (Connect Timeout Error 151.185.34.24:6006)
+  // because 6006 is firewalled; only the notebooksll proxy is public.
+  const proxiedBase = process.env.JARVISLABS_VIDEO_URL?.replace(/\/$/, "");
+  const directBase = process.env.JARVISLABS_DIRECT_URL?.replace(/\/$/, "");
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  const push = (u: string) => {
+    if (!seen.has(u)) {
+      seen.add(u);
+      candidates.push(u);
+    }
+  };
+
+  // 1. original url (now proxied, after ltxgpu fix)
+  push(url);
+
+  // 2. proxied counterpart (if url was direct, add proxied)
+  if (proxiedBase) {
+    try {
+      const orig = new URL(url);
+      const proxied = new URL(orig.pathname + orig.search, proxiedBase);
+      push(proxied.toString());
+    } catch {}
+  }
+
+  // 3. direct counterpart — last resort only
+  if (directBase) {
+    try {
+      const orig = new URL(url);
+      const direct = new URL(orig.pathname + orig.search, directBase);
+      push(direct.toString());
+    } catch {}
+  }
+
+  // If url was direct and proxied exists, prefer proxied first
+  if (proxiedBase && url.includes(":6006") && candidates.length > 1) {
+    const proxiedFirst = candidates.find((c) => c.includes("notebooksll") || c.includes("notebooksc"));
+    if (proxiedFirst) {
+      const idx = candidates.indexOf(proxiedFirst);
+      if (idx > 0) {
+        candidates.splice(idx, 1);
+        candidates.unshift(proxiedFirst);
+      }
+    }
+  }
+
+  let lastErr: unknown = null;
+  for (const candidate of candidates) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 120_000);
+        const res = await fetch(candidate, { signal: controller.signal });
+        clearTimeout(t);
+        if (!res.ok) throw new Error(`clip download failed (${res.status}) for ${candidate}`);
+        if (!res.body) throw new Error(`no body for ${candidate}`);
+
+        // Stream to file instead of buffering whole clip in memory
+        const { createWriteStream } = await import("node:fs");
+        await new Promise<void>((resolve, reject) => {
+          const ws = createWriteStream(dest);
+          const reader = res.body!.getReader();
+          const pump = async () => {
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) ws.write(Buffer.from(value));
+              }
+              ws.end(resolve);
+            } catch (e) {
+              ws.destroy();
+              reject(e);
+            }
+          };
+          ws.on("error", reject);
+          pump().catch(reject);
+        });
+        return dest;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Don't retry on 4xx
+        if (msg.includes("(404)") || msg.includes("(403)")) break;
+        if (attempt < 2) {
+          const delay = 1000 * 2 ** attempt;
+          console.warn(`clip download retry ${attempt + 1}/3 for ${candidate}: ${msg} — waiting ${delay}ms`);
+          await new Promise((r) => setTimeout(r, delay));
+        }
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`clip download failed for ${url}: ${String(lastErr)}`);
 }
 
 export function clipPathFor(jobId: string, shotId: string) {
