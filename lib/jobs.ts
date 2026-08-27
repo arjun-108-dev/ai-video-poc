@@ -26,22 +26,44 @@ export type Job = {
   gatewayUrl?: string;
 };
 
+// Per-job async mutex: serializes read-modify-write access to the same job file
+// so concurrent updateJob calls never interleave writes or drop each other's
+// mutations (the status route polls several shots in parallel per tick).
+const jobLocks = new Map<string, Promise<void>>();
+
+function withJobLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = jobLocks.get(id) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  jobLocks.set(
+    id,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
+}
+
 export async function createJob(job: Job) {
-  await ensureDirs();
-  await writeJson(path.join(JOBS_DIR, `${job.id}.json`), job);
+  await withJobLock(job.id, async () => {
+    await ensureDirs();
+    await writeJson(path.join(JOBS_DIR, `${job.id}.json`), job);
+  });
 }
 
 export async function getJob(id: string): Promise<Job | null> {
   return readJson<Job>(path.join(JOBS_DIR, `${id}.json`));
 }
 
-export async function updateJob(id: string, mutate: (job: Job) => void) {
-  const job = await getJob(id);
-  if (!job) return null;
-  mutate(job);
-  job.lastPolledAt = Date.now();
-  await writeJson(path.join(JOBS_DIR, `${id}.json`), job);
-  return job;
+export async function updateJob(id: string, mutate: (job: Job) => void): Promise<Job | null> {
+  return withJobLock(id, async () => {
+    const job = await getJob(id);
+    if (!job) return null;
+    mutate(job);
+    job.lastPolledAt = Date.now();
+    await writeJson(path.join(JOBS_DIR, `${id}.json`), job);
+    return job;
+  });
 }
 
 export function jobOverallStatus(job: Job) {

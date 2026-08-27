@@ -24,29 +24,42 @@ export async function GET(
       const pending = job.shots.filter(
         (s) => s.status === "queued" || s.status === "processing",
       );
-      await Promise.all(
+
+      // Parallel network polls, single write — avoid concurrent read-modify-
+      // write cycles that corrupt the job file or drop each other's mutations.
+      const results = await Promise.all(
         pending.map(async (shot) => {
-          if (!shot.requestId) return;
+          if (!shot.requestId) return null;
           try {
             const result = await checkStatus(shot.requestId, job!.provider, job!.gatewayUrl);
-            await updateJob(id, (j: Job) => {
-              const target = j.shots.find((s) => s.shotId === shot.shotId);
-              if (!target) return;
-              if (result.status === "COMPLETED" && result.mediaUrl) {
-                target.status = "completed";
-                target.mediaUrl = result.mediaUrl;
-              } else if (result.status === "ERROR") {
-                target.status = "error";
-                target.error = result.error;
-              } else if (result.status === "PROCESSING") {
-                target.status = "processing";
-              }
-            });
+            return { shotId: shot.shotId, result };
           } catch (err) {
             console.error("poll failed", shot.shotId, err);
+            return null;
           }
         }),
       );
+      const resolved: { shotId: string; result: { status: string; mediaUrl?: string; error?: string } }[] = [];
+      for (const r of results) if (r) resolved.push(r);
+
+      if (resolved.length > 0) {
+        await updateJob(id, (j: Job) => {
+          for (const { shotId, result } of resolved) {
+            const target = j.shots.find((s) => s.shotId === shotId);
+            if (!target) continue;
+            if (result.status === "COMPLETED" && result.mediaUrl) {
+              target.status = "completed";
+              target.mediaUrl = result.mediaUrl;
+            } else if (result.status === "ERROR") {
+              target.status = "error";
+              target.error = result.error;
+            } else if (result.status === "PROCESSING") {
+              target.status = "processing";
+            }
+          }
+        });
+      }
+
       const refetched = await getJob(id);
       if (!refetched) {
         return NextResponse.json({ error: "Job not found" }, { status: 404 });

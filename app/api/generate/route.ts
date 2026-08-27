@@ -8,7 +8,8 @@ import {
   type ShotState,
 } from "@/lib/jobs";
 import { newId, readImageMeta, incrementPixazoUsage } from "@/lib/store";
-import { submitImageToVideo } from "@/lib/providers";
+import { getVideoProvider, submitImageToVideo } from "@/lib/providers";
+import { ensureRunning } from "@/lib/control-plane";
 import { OUTPUT_BUCKET, getPresignedPutUrl, isStorageConfigured } from "@/lib/storage";
 
 export const runtime = "nodejs";
@@ -70,9 +71,27 @@ export async function POST(request: Request) {
       }
     }
 
+    const provider = getVideoProvider(providerOverride ?? process.env.VIDEO_PROVIDER ?? "pixazo");
+    // Self-hosted LTX: wake the GPU (resume + model load) before submitting shots, and pin
+    // the (rotating) gateway URL onto the job so status polling never hits a stale env URL.
+    let gatewayUrl: string | undefined;
+    if (provider === "ltxgpu") {
+      try {
+        const vm = await ensureRunning();
+        gatewayUrl = vm.gateway_url;
+        console.log(
+          `[generate] control-plane ensure-running -> ${vm.status} (action=${vm.action ?? "none"}, machine=${vm.machine_id}, gateway=${gatewayUrl ?? "none"})`,
+        );
+      } catch (err) {
+        console.warn(
+          `[generate] control-plane ensure-running failed (${err instanceof Error ? err.message : err}) — falling back to static JARVISLABS_VIDEO_URL`,
+        );
+      }
+    }
+
     const jobId = newId();
     // For ltxgpu: pre-create clip S3 keys + presigned PUTs so GPU *pushes* instead of Next.js pulling from /media
-    const usePush = (providerOverride ?? process.env.VIDEO_PROVIDER ?? "pixazo").toLowerCase() === "ltxgpu" && isStorageConfigured() && !MOCK_VIDEO;
+    const usePush = provider === "ltxgpu" && isStorageConfigured() && !MOCK_VIDEO;
     const presignedPuts: (string | null)[] = [];
     const clipKeys: string[] = [];
     if (usePush) {
@@ -98,7 +117,8 @@ export async function POST(request: Request) {
       imageIds,
       shots,
       lastPolledAt: Date.now(),
-      provider: providerOverride ?? process.env.VIDEO_PROVIDER ?? "pixazo",
+      provider,
+      gatewayUrl,
     };
 
     let submitted = 0;
@@ -114,6 +134,7 @@ export async function POST(request: Request) {
             duration: shot.duration,
             cameraMotion: shot.cameraMotion,
             uploadUrl,
+            gatewayUrl,
           },
           providerOverride,
         );

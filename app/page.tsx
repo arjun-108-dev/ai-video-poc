@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   Clapperboard,
   Film,
+  Loader2,
   Sparkles,
 } from "lucide-react";
 import UploadZone, { type LocalImage } from "@/components/UploadZone";
@@ -51,6 +52,7 @@ export default function Home() {
   const [overall, setOverall] = useState("generating");
   const [reelUrl, setReelUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [wakingGpu, setWakingGpu] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [videoProvider, setVideoProvider] = useState<"novai" | "pixazo" | "ltxgpu">("novai");
@@ -150,6 +152,20 @@ export default function Home() {
     setBusy(true);
     setError(null);
     try {
+      if (videoProvider === "ltxgpu") {
+        setWakingGpu(true);
+        try {
+          const res = await fetch("/api/vm/ensure-running", { method: "POST" });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            console.warn("ensure-running warn (falling back to static URL):", data);
+          }
+        } catch (err) {
+          console.warn("ensure-running unreachable (falling back to static URL):", err);
+        } finally {
+          setWakingGpu(false);
+        }
+      }
       const res = await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -174,7 +190,10 @@ export default function Home() {
     const poll = async () => {
       try {
         const res = await fetch(`/api/status/${jobId}`, { cache: "no-store" });
-        if (!res.ok) return;
+        if (!res.ok) {
+          const body = await res.json().catch(() => null);
+          throw new Error(body?.error ?? `Status check failed (${res.status})`);
+        }
         const data = (await res.json()) as {
           overall: string;
           error?: string;
@@ -198,7 +217,11 @@ export default function Home() {
             await runExport(jobId);
           }
         }
-      } catch {}
+      } catch (err) {
+        if (cancelled) return;
+        if (pollRef.current) clearInterval(pollRef.current);
+        setError(err instanceof Error ? err.message : "Status check failed");
+      }
     };
 
     poll();
@@ -287,6 +310,19 @@ export default function Home() {
           >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{error}</span>
+          </div>
+        )}
+
+        {wakingGpu && (
+          <div
+            role="status"
+            className="mb-6 flex items-center gap-3 rounded-xl border border-violet-400/30 bg-violet-500/10 p-4 text-sm text-violet-200"
+          >
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            <span>
+              Waking GPU… resuming the RTX Pro 6000 and loading the model. First time takes ~2–3
+              min; you&apos;ll go straight to generation once it&apos;s ready.
+            </span>
           </div>
         )}
 

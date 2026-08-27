@@ -30,10 +30,12 @@ In `D:\ai-video\.env.local` (gitignored):
 ```
 CONTROL_PLANE_URL=http://127.0.0.1:8001
 JL_API_KEY=your_jarvislabs_api_key        # from https://jarvislabs.ai/settings/api-keys
-MACHINE_ID=481997                         # dashboard > instance > ID
+MACHINE_ID=482973                         # seed — control-plane adopts the live id on rotation
 JARVISLABS_REGION=india-chennai-01        # IN1 for RTX PRO 6000
+JARVISLABS_INSTANCE_NAME=Name me          # discovery filter (must be unique)
+JARVISLABS_GPU_TYPE=RTX-PRO6000           # discovery filter
 JARVISLABS_VIDEO_URL=https://<id>.notebooksll.jarvislabs.net  # fallback, auto-updated after resume
-JARVISLABS_DIRECT_URL=http://<vm-ip>:6006                # optional, bypasses Cloudflare
+JARVISLABS_DIRECT_URL=http://<vm-ip>:6006                # fallback; live IP returned by /vm/*
 HF_TOKEN=hf_...
 ```
 
@@ -68,6 +70,7 @@ Now: `if import fails else skip` → resume skips all three, only `pipe.from_pre
 - `ensure-running` 504 timeout → VM may be `Failed` or region mismatch; check `GET /vm/status` `instance` error.
 - Gateway URL rotated after resume → `control-plane/state.json` updated; old `JARVISLABS_VIDEO_URL` in `.env.local` is ignored when `job.gatewayUrl` exists.
 - Control-plane not running → generate falls back to static `JARVISLABS_VIDEO_URL` (if Running) with a warning banner.
+- **Machine ID rotated** (JarvisLabs reassigns `machine_id` + public IP on pause/resume) → control-plane auto-discovers the live instance (`users/fetch` matched on `JARVISLABS_INSTANCE_NAME` + `JARVISLABS_GPU_TYPE`), adopts it, and retries — no `.env.local` edit needed. `MACHINE_ID` is just a seed; the current id is tracked in `state.json` (`machine_id_history`). `vm/status` and `vm/resume` responses expose the live `direct_url` (`http://<public_ip>:6006`).
 
 ## Later: baked image
 

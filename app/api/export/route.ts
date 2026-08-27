@@ -8,12 +8,40 @@ import {
   downloadClip,
 } from "@/lib/stitch";
 import { uploadToBucket } from "@/lib/storage";
+import { pause as controlPlanePause } from "@/lib/control-plane";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
 const OUTPUT_BUCKET_NAME =
   process.env.SUPABASE_OUTPUT_BUCKET ?? "reels-outputs";
+
+function fireAndForgetPause(jobId: string, gatewayUrl?: string) {
+  const gateway = gatewayUrl || process.env.JARVISLABS_VIDEO_URL;
+  void (async () => {
+    try {
+      const res = await controlPlanePause();
+      console.log(`[export] control-plane /vm/pause ok (${res.status}) for job ${jobId}`);
+    } catch (err) {
+      console.warn(
+        `[export] control-plane /vm/pause failed (${err instanceof Error ? err.message : err})`,
+      );
+    }
+    if (gateway) {
+      try {
+        const r = await fetch(`${gateway.replace(/\/$/, "")}/admin/pause`, {
+          method: "POST",
+          cache: "no-store",
+        });
+        console.log(`[export] GPU /admin/pause -> ${r.status} for job ${jobId}`);
+      } catch (err) {
+        console.warn(
+          `[export] GPU /admin/pause failed (${err instanceof Error ? err.message : err})`,
+        );
+      }
+    }
+  })();
+}
 
 export async function POST(request: Request) {
   try {
@@ -79,6 +107,10 @@ export async function POST(request: Request) {
         j.reelUrl = `/api/reel/${j.id}`;
       });
       job = (await getJob(job.id))!;
+
+      // Stitch + upload succeeded — fire-and-forget: pause the VM via the control-plane
+      // and ask the GPU to drain + self-pause. Never blocks the export response.
+      fireAndForgetPause(job.id, job.gatewayUrl);
 
       return NextResponse.json({
         reelUrl,

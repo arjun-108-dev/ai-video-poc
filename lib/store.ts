@@ -31,7 +31,11 @@ export async function readJson<T>(file: string): Promise<T | null> {
 
 export async function writeJson(file: string, data: unknown) {
   await ensureDirs();
-  await fs.writeFile(file, JSON.stringify(data, null, 2), "utf-8");
+  // Atomic write: write to a temp file then rename. Concurrent readers/writers
+  // never observe a partially-written file (rename is atomic on Windows).
+  const tmp = `${file}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), "utf-8");
+  await fs.rename(tmp, file);
 }
 
 export type StoredImage = {
