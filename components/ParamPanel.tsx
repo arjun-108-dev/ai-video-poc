@@ -1,7 +1,9 @@
 "use client";
 
 import { THEMES, VIBES, TARGET_DURATIONS, PRODUCT_CATEGORIES } from "@/lib/schemas";
-import { cn } from "@/lib/utils";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Textarea } from "@/components/ui/textarea";
 
 export type Params = {
   productCategory: (typeof PRODUCT_CATEGORIES)[number];
@@ -27,31 +29,6 @@ const DURATION_LABEL: Record<number, string> = {
   30: "30s · deep dive",
 };
 
-function Pill({
-  active,
-  onClick,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "rounded-full border px-4 py-2 text-sm font-medium transition-colors",
-        active
-          ? "border-violet-400 bg-violet-500/20 text-violet-200"
-          : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200",
-      )}
-    >
-      {children}
-    </button>
-  );
-}
-
 export default function ParamPanel({
   params,
   onChange,
@@ -63,80 +40,107 @@ export default function ParamPanel({
     onChange({ ...params, [key]: value });
 
   return (
-    <div className="space-y-6">
-      <div>
-        <label className="mb-2 block text-sm font-medium text-zinc-300">
-          Product category
-        </label>
-        <div className="flex flex-wrap gap-2">
+    <FieldGroup>
+      <Field>
+        <FieldLabel>Product category</FieldLabel>
+        <ToggleGroup
+          variant="outline"
+          size="sm"
+          className="flex flex-wrap gap-2"
+          value={[params.productCategory]}
+          onValueChange={(v) => {
+            const next = (v as string[])[0] as Params["productCategory"] | undefined;
+            if (next) set("productCategory", next);
+          }}
+        >
           {PRODUCT_CATEGORIES.map((c) => (
-            <Pill key={c} active={params.productCategory === c} onClick={() => set("productCategory", c)}>
+            <ToggleGroupItem key={c} value={c} aria-label={c}>
               {c}
-            </Pill>
+            </ToggleGroupItem>
           ))}
-        </div>
-      </div>
+        </ToggleGroup>
+      </Field>
 
-      <div>
-        <label className="mb-2 block text-sm font-medium text-zinc-300">Theme</label>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+      <Field>
+        <FieldLabel>Theme</FieldLabel>
+        <ToggleGroup
+          variant="outline"
+          size="sm"
+          className="grid grid-cols-2 gap-2 sm:grid-cols-3"
+          value={[params.theme]}
+          onValueChange={(v) => {
+            const next = (v as string[])[0] as Params["theme"] | undefined;
+            if (next) set("theme", next);
+          }}
+        >
           {THEMES.map((t) => (
-            <button
+            <ToggleGroupItem
               key={t}
-              type="button"
-              onClick={() => set("theme", t)}
-              className={cn(
-                "rounded-xl border px-3 py-3 text-left text-sm font-medium transition-colors",
-                params.theme === t
-                  ? "border-violet-400 bg-violet-500/20 text-violet-100"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500",
-              )}
+              value={t}
+              aria-label={t}
+              className="justify-start gap-1.5"
             >
-              <span className="mr-1.5">{THEME_EMOJI[t]}</span>
+              <span aria-hidden>{THEME_EMOJI[t]}</span>
               {t}
-            </button>
+            </ToggleGroupItem>
           ))}
-        </div>
-      </div>
+        </ToggleGroup>
+      </Field>
 
-      <div>
-        <label className="mb-2 block text-sm font-medium text-zinc-300">Vibe</label>
-        <div className="flex flex-wrap gap-2">
+      <Field>
+        <FieldLabel>Vibe</FieldLabel>
+        <ToggleGroup
+          variant="outline"
+          size="sm"
+          className="flex flex-wrap gap-2"
+          value={[params.vibe]}
+          onValueChange={(v) => {
+            const next = (v as string[])[0] as Params["vibe"] | undefined;
+            if (next) set("vibe", next);
+          }}
+        >
           {VIBES.map((v) => (
-            <Pill key={v} active={params.vibe === v} onClick={() => set("vibe", v)}>
+            <ToggleGroupItem key={v} value={v} aria-label={v}>
               {v}
-            </Pill>
+            </ToggleGroupItem>
           ))}
-        </div>
-      </div>
+        </ToggleGroup>
+      </Field>
 
-      <div>
-        <label className="mb-2 block text-sm font-medium text-zinc-300">
-          Reel duration
-        </label>
-        <div className="flex flex-wrap gap-2">
+      <Field>
+        <FieldLabel>Reel duration</FieldLabel>
+        <ToggleGroup
+          variant="outline"
+          size="sm"
+          className="flex flex-wrap gap-2"
+          value={[String(params.targetDuration)]}
+          onValueChange={(v) => {
+            const raw = (v as string[])[0];
+            if (raw) set("targetDuration", Number(raw) as Params["targetDuration"]);
+          }}
+        >
           {TARGET_DURATIONS.map((d) => (
-            <Pill key={d} active={params.targetDuration === d} onClick={() => set("targetDuration", d)}>
+            <ToggleGroupItem key={d} value={String(d)} aria-label={DURATION_LABEL[d]}>
               {DURATION_LABEL[d]}
-            </Pill>
+            </ToggleGroupItem>
           ))}
-        </div>
-      </div>
+        </ToggleGroup>
+      </Field>
 
-      <div>
-        <label htmlFor="notes" className="mb-2 block text-sm font-medium text-zinc-300">
-          Notes for the director <span className="text-zinc-500">(optional)</span>
-        </label>
-        <textarea
+      <Field>
+        <FieldLabel htmlFor="notes">
+          Notes for the director <span className="font-normal text-muted-foreground">(optional)</span>
+        </FieldLabel>
+        <Textarea
           id="notes"
           value={params.notes}
           onChange={(e) => set("notes", e.target.value)}
           maxLength={500}
           rows={2}
           placeholder="e.g. emphasize the red laces, autumn mood, no people in frame…"
-          className="w-full resize-none rounded-xl border border-zinc-700 bg-zinc-900 p-3 text-sm text-zinc-200 placeholder:text-zinc-600 focus:border-violet-400 focus:outline-none"
         />
-      </div>
-    </div>
+        <FieldDescription>{params.notes.length}/500</FieldDescription>
+      </Field>
+    </FieldGroup>
   );
 }

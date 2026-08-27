@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState } from "react";
 import { ImagePlus, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 
 export type LocalImage = {
   file: File;
@@ -41,7 +42,7 @@ export default function UploadZone({
   };
 
   return (
-    <div>
+    <div className="flex flex-col gap-4">
       <div
         role="button"
         tabIndex={0}
@@ -59,19 +60,17 @@ export default function UploadZone({
           addFiles(e.dataTransfer.files);
         }}
         className={cn(
-          "flex cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed p-10 text-center transition-colors",
+          "flex cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed p-10 text-center transition-colors",
           dragging
-            ? "border-violet-400 bg-violet-500/10"
-            : "border-zinc-700 bg-zinc-900 hover:border-zinc-500",
+            ? "border-primary bg-primary/10"
+            : "border-border bg-card hover:border-primary/50",
         )}
       >
-        <div className="rounded-full bg-zinc-800 p-4">
-          <ImagePlus className="h-7 w-7 text-violet-300" />
+        <div className="rounded-full bg-muted p-4">
+          <ImagePlus className="size-7 text-primary" />
         </div>
-        <p className="font-medium text-zinc-200">
-          Drop product images here or click to browse
-        </p>
-        <p className="text-sm text-zinc-500">
+        <p className="font-medium">Drop product images here or click to browse</p>
+        <p className="text-sm text-muted-foreground">
           JPG / PNG / WebP · up to {max} images · max 10MB each
         </p>
         <input
@@ -88,23 +87,28 @@ export default function UploadZone({
       </div>
 
       {images.length > 0 && (
-        <ul className="mt-4 grid grid-cols-3 gap-3 sm:grid-cols-5" aria-label="Selected images">
+        <ul className="grid grid-cols-3 gap-3 sm:grid-cols-5" aria-label="Selected images">
           {images.map((img, i) => (
-            <li key={img.previewUrl} className="group relative aspect-square overflow-hidden rounded-xl border border-zinc-700">
+            <li
+              key={img.previewUrl}
+              className="group relative aspect-square overflow-hidden rounded-xl border bg-card"
+            >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={img.previewUrl}
                 alt={`Product image ${i + 1}`}
                 className="h-full w-full object-cover"
               />
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="icon-xs"
                 onClick={() => removeAt(i)}
                 aria-label={`Remove image ${i + 1}`}
-                className="absolute top-1.5 right-1.5 rounded-full bg-black/70 p-1 text-white opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                className="absolute top-1.5 right-1.5 rounded-full bg-black/70 text-white opacity-0 transition-opacity hover:bg-black/80 group-hover:opacity-100 focus:opacity-100"
               >
-                <X className="h-4 w-4" />
-              </button>
+                <X />
+              </Button>
               <span className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">
                 Image {i}
               </span>

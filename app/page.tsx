@@ -6,14 +6,29 @@ import {
   ArrowLeft,
   Clapperboard,
   Film,
-  Loader2,
   Sparkles,
 } from "lucide-react";
 import UploadZone, { type LocalImage } from "@/components/UploadZone";
 import ParamPanel, { type Params } from "@/components/ParamPanel";
 import ShotTimeline from "@/components/ShotTimeline";
 import { ProgressView, ReelResult, type ShotStatus } from "@/components/ReelPreview";
+import GpuWakeModal, {
+  type ModelStatus,
+  type WakePhase,
+} from "@/components/GpuWakeModal";
 import type { ReelPlan, Shot } from "@/lib/schemas";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Spinner } from "@/components/ui/spinner";
+import { Separator } from "@/components/ui/separator";
 
 type Usage = {
   pixazoCalls: number;
@@ -37,6 +52,9 @@ const DEFAULT_PARAMS: Params = {
   notes: "",
 };
 
+const WAKE_POLL_MS = 2500;
+const WAKE_TIMEOUT_MS = 240_000;
+
 export default function Home() {
   const [step, setStep] = useState<Step>("upload");
   const [images, setImages] = useState<LocalImage[]>([]);
@@ -52,11 +70,19 @@ export default function Home() {
   const [overall, setOverall] = useState("generating");
   const [reelUrl, setReelUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [wakingGpu, setWakingGpu] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [videoProvider, setVideoProvider] = useState<"novai" | "pixazo" | "ltxgpu">("novai");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Wake modal state — replaces the old wakingGpu banner
+  const [wakeOpen, setWakeOpen] = useState(false);
+  const [wakePhase, setWakePhase] = useState<WakePhase>("resume");
+  const [wakeStatus, setWakeStatus] = useState<ModelStatus | null>(null);
+  const [wakeError, setWakeError] = useState<string | null>(null);
+  const wakePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const wakeStartedAtRef = useRef<number>(0);
+  const wakeEnsureFailedRef = useRef(false);
 
   useEffect(() => {
     fetch("/api/usage")
@@ -71,9 +97,17 @@ export default function Home() {
   useEffect(
     () => () => {
       if (pollRef.current) clearInterval(pollRef.current);
+      if (wakePollRef.current) clearInterval(wakePollRef.current);
     },
     [],
   );
+
+  const stopWakePolling = useCallback(() => {
+    if (wakePollRef.current) {
+      clearInterval(wakePollRef.current);
+      wakePollRef.current = null;
+    }
+  }, []);
 
   const uploadImages = useCallback(async (): Promise<string[]> => {
     const form = new FormData();
@@ -147,35 +181,173 @@ export default function Home() {
     [uploadedIds, params, planVersion, uploadImages],
   );
 
-  const approveAndGenerate = async () => {
+  const doGenerate = useCallback(async () => {
+    if (!plan) return;
+    const res = await fetch("/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ imageIds: uploadedIds, plan, provider: videoProvider }),
+    });
+    if (!res.ok) throw new Error((await res.json()).error ?? "Generate failed");
+    const data = (await res.json()) as { jobId: string };
+    setJobId(data.jobId);
+    setShotStatuses(plan.shots.map((s) => ({ ...s, status: "pending" })));
+    setStep("generating");
+  }, [plan, uploadedIds, videoProvider]);
+
+  const fetchModelStatus = useCallback(async (): Promise<ModelStatus | null> => {
+    try {
+      const r = await fetch("/api/vm/model-status", { cache: "no-store" });
+      if (!r.ok) {
+        const body = await r.json().catch(() => ({}));
+        return {
+          vm_status: "Unknown",
+          gateway_url: null,
+          gateway_ok: false,
+          model_loaded: false,
+          model_error: null,
+          vram_mb: null,
+          uptime_s: null,
+          error: body?.error ?? `model-status ${r.status}`,
+        };
+      }
+      return (await r.json()) as ModelStatus;
+    } catch (err) {
+      return {
+        vm_status: "Unknown",
+        gateway_url: null,
+        gateway_ok: false,
+        model_loaded: false,
+        model_error: null,
+        vram_mb: null,
+        uptime_s: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }, []);
+
+  const handleWakeContinueAnyway = useCallback(async () => {
+    stopWakePolling();
+    setWakeOpen(false);
+    setWakePhase("resume");
+    try {
+      await doGenerate();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Generate failed");
+    } finally {
+      setBusy(false);
+    }
+  }, [doGenerate, stopWakePolling]);
+
+  const handleWakeClose = useCallback(() => {
+    stopWakePolling();
+    setWakeOpen(false);
+    setWakePhase("resume");
+    setWakeError(null);
+    setBusy(false);
+  }, [stopWakePolling]);
+
+  const startWakeFlow = useCallback(async () => {
     if (!plan) return;
     setBusy(true);
     setError(null);
-    try {
-      if (videoProvider === "ltxgpu") {
-        setWakingGpu(true);
-        try {
-          const res = await fetch("/api/vm/ensure-running", { method: "POST" });
-          if (!res.ok) {
-            const data = await res.json().catch(() => ({}));
-            console.warn("ensure-running warn (falling back to static URL):", data);
-          }
-        } catch (err) {
-          console.warn("ensure-running unreachable (falling back to static URL):", err);
-        } finally {
-          setWakingGpu(false);
+    setWakeOpen(true);
+    setWakePhase("resume");
+    setWakeStatus(null);
+    setWakeError(null);
+    wakeEnsureFailedRef.current = false;
+    wakeStartedAtRef.current = Date.now();
+    stopWakePolling();
+
+    // Fire ensure-running in background — server re-confirms anyway in /api/generate
+    // so failure here is non-fatal (warn + fall back to static URL).
+    void fetch("/api/vm/ensure-running", { method: "POST" })
+      .then(async (r) => {
+        if (!r.ok) {
+          const data = await r.json().catch(() => ({}));
+          console.warn("ensure-running warn (falling back to static URL):", data);
+          wakeEnsureFailedRef.current = true;
         }
-      }
-      const res = await fetch("/api/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageIds: uploadedIds, plan, provider: videoProvider }),
+      })
+      .catch((err) => {
+        console.warn("ensure-running unreachable (falling back to static URL):", err);
+        wakeEnsureFailedRef.current = true;
       });
-      if (!res.ok) throw new Error((await res.json()).error ?? "Generate failed");
-      const data = (await res.json()) as { jobId: string };
-      setJobId(data.jobId);
-      setShotStatuses(plan.shots.map((s) => ({ ...s, status: "pending" })));
-      setStep("generating");
+
+    const tick = async () => {
+      if (Date.now() - wakeStartedAtRef.current > WAKE_TIMEOUT_MS) {
+        stopWakePolling();
+        setWakePhase("error");
+        setWakeError("Timed out waiting for the GPU and model to become ready.");
+        return;
+      }
+      const s = await fetchModelStatus();
+      if (!s) return;
+      setWakeStatus(s);
+
+      if (s.model_error) {
+        stopWakePolling();
+        setWakePhase("error");
+        setWakeError(s.model_error);
+        return;
+      }
+      if (s.error && !s.gateway_ok) {
+        // control-plane unreachable — if ensure also failed, surface after a grace period
+        const elapsed = Date.now() - wakeStartedAtRef.current;
+        if (wakeEnsureFailedRef.current && elapsed > 15000) {
+          stopWakePolling();
+          setWakePhase("error");
+          setWakeError(s.error);
+          return;
+        }
+        return;
+      }
+      if (s.model_loaded) {
+        stopWakePolling();
+        setWakePhase("done");
+        // brief completion beat before handing off to generate
+        setTimeout(async () => {
+          setWakeOpen(false);
+          try {
+            await doGenerate();
+          } catch (err) {
+            setError(err instanceof Error ? err.message : "Generate failed");
+          } finally {
+            setBusy(false);
+            setWakePhase("resume");
+          }
+        }, 700);
+        return;
+      }
+      if (s.gateway_ok) {
+        setWakePhase((prev) => (prev === "resume" ? "model" : prev));
+      }
+    };
+
+    await tick();
+    wakePollRef.current = setInterval(tick, WAKE_POLL_MS);
+  }, [plan, doGenerate, fetchModelStatus, stopWakePolling]);
+
+  const handleWakeRetry = useCallback(() => {
+    stopWakePolling();
+    setWakePhase("resume");
+    setWakeError(null);
+    setWakeStatus(null);
+    // re-enter flow
+    void startWakeFlow();
+  }, [startWakeFlow, stopWakePolling]);
+
+  const approveAndGenerate = async () => {
+    if (!plan) return;
+    if (busy) return;
+    if (videoProvider === "ltxgpu") {
+      await startWakeFlow();
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await doGenerate();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Generate failed");
     } finally {
@@ -259,183 +431,199 @@ export default function Home() {
     setShotStatuses([]);
     setReelUrl(null);
     setError(null);
+    setWakeOpen(false);
+    setWakePhase("resume");
+    setWakeStatus(null);
+    setWakeError(null);
+    stopWakePolling();
   };
 
   const usageBadge = usage && (
-    <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
-      <span
-        className={`rounded-full px-2.5 py-1 font-medium ${
-          usage.mockVideo
-            ? "bg-emerald-500/15 text-emerald-300"
-            : "bg-amber-500/15 text-amber-300"
-        }`}
-      >
-        {usage.mockVideo ? "MOCK MODE · 0 API calls used" : "LIVE MODE"}
-      </span>
-      <span className="rounded-full bg-zinc-800 px-2.5 py-1 text-zinc-400">
+    <div className="flex flex-wrap items-center gap-2">
+      <Badge variant={usage.mockVideo ? "secondary" : "default"}>
+        {usage.mockVideo ? "MOCK MODE · 0 API calls" : "LIVE MODE"}
+      </Badge>
+      <Badge variant="outline">
         LTX calls: {usage.pixazoCalls}/{usage.estimatedLimit}
-      </span>
+      </Badge>
       {!usage.gemmaConfigured && (
-        <span className="rounded-full bg-red-500/15 px-2.5 py-1 text-red-300">
-          GEMINI_API_KEY missing
-        </span>
+        <Badge variant="destructive">GEMINI_API_KEY missing</Badge>
       )}
     </div>
   );
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="border-b border-zinc-800 bg-zinc-950/80 backdrop-blur">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-6 py-5">
+    <div className="min-h-screen bg-background text-foreground">
+      <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-4 px-6 py-5">
           <div className="flex items-center gap-3">
-            <div className="rounded-xl bg-violet-600/20 p-2.5">
-              <Film className="h-6 w-6 text-violet-300" />
+            <div className="rounded-xl bg-primary/15 p-2.5">
+              <Film className="size-6 text-primary" />
             </div>
             <div>
               <h1 className="text-lg font-bold tracking-tight">ReelForge</h1>
-              <p className="text-xs text-zinc-500">
-                AI product reels — plan → approve → generate
-              </p>
+              <p className="text-xs text-muted-foreground">AI product reels — plan → approve → generate</p>
             </div>
           </div>
           {usageBadge}
         </div>
       </header>
 
-      <main className="mx-auto max-w-4xl px-6 py-10">
+      <main className="mx-auto flex max-w-4xl flex-col gap-6 px-6 py-10">
         {error && (
-          <div
-            role="alert"
-            className="mb-6 flex items-start gap-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-200"
-          >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {wakingGpu && (
-          <div
-            role="status"
-            className="mb-6 flex items-center gap-3 rounded-xl border border-violet-400/30 bg-violet-500/10 p-4 text-sm text-violet-200"
-          >
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-            <span>
-              Waking GPU… resuming the RTX Pro 6000 and loading the model. First time takes ~2–3
-              min; you&apos;ll go straight to generation once it&apos;s ready.
-            </span>
-          </div>
+          <Alert variant="destructive">
+            <AlertCircle />
+            <AlertTitle>Something went wrong</AlertTitle>
+            <AlertDescription className="break-words">{error}</AlertDescription>
+          </Alert>
         )}
 
         {step === "upload" && (
-          <section aria-label="Upload products">
-            <h2 className="mb-2 flex items-center gap-2 text-xl font-semibold">
-              <Sparkles className="h-5 w-5 text-violet-300" />
-              Upload your product photos
-            </h2>
-            <p className="mb-6 text-sm text-zinc-400">
-              Add 2–5 shots of your product (different angles work best). The AI
-              director will turn them into a multi-shot Instagram reel.
-            </p>
-            <UploadZone images={images} onChange={setImages} />
-            <button
-              type="button"
-              disabled={images.length < 1}
-              onClick={() => setStep("configure")}
-              className="mt-6 w-full rounded-xl bg-violet-600 py-3 font-semibold text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto sm:px-10"
-            >
-              Continue ({images.length}/5)
-            </button>
-          </section>
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Sparkles className="size-4 text-primary" />
+                Upload your product photos
+              </CardTitle>
+              <CardDescription>
+                Add 2–5 shots of your product (different angles work best). The AI director will turn
+                them into a multi-shot Instagram reel.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-6">
+              <UploadZone images={images} onChange={setImages} />
+              <div className="flex">
+                <Button
+                  type="button"
+                  disabled={images.length < 1}
+                  onClick={() => setStep("configure")}
+                  className="w-full sm:w-auto"
+                >
+                  Continue ({images.length}/5)
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
         )}
 
         {step === "configure" && (
-          <section aria-label="Configure reel">
-            <button
+          <div className="flex flex-col gap-6">
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
               onClick={() => setStep("upload")}
-              className="mb-4 inline-flex items-center gap-1.5 text-sm text-zinc-400 hover:text-zinc-200"
+              className="w-fit"
             >
-              <ArrowLeft className="h-4 w-4" /> Back
-            </button>
-            <h2 className="mb-2 flex items-center gap-2 text-xl font-semibold">
-              <Clapperboard className="h-5 w-5 text-violet-300" />
-              Describe the reel you want
-            </h2>
-            <p className="mb-6 text-sm text-zinc-400">
-              The director AI will propose a shot-by-shot plan for your approval.
-            </p>
-            <div className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-              <label className="mb-2 block text-sm font-medium text-zinc-300">Video provider</label>
-              <div className="grid grid-cols-3 gap-3">
-                <button
-                  type="button"
-                  onClick={() => setVideoProvider("novai")}
-                  className={`rounded-xl border p-3 text-left text-sm font-medium transition-colors ${videoProvider === "novai" ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"}`}
-                >
-                  <div className="font-semibold">NovAI CogVideoX-Flash</div>
-                  <div className="text-xs opacity-70">Free · 5s · 720p</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVideoProvider("pixazo")}
-                  className={`rounded-xl border p-3 text-left text-sm font-medium transition-colors ${videoProvider === "pixazo" ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"}`}
-                >
-                  <div className="font-semibold">Pixazo LTX-Video</div>
-                  <div className="text-xs opacity-70">ltx-video · 9:16</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVideoProvider("ltxgpu")}
-                  className={`rounded-xl border p-3 text-left text-sm font-medium transition-colors ${videoProvider === "ltxgpu" ? "border-violet-400 bg-violet-500/20 text-violet-100" : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"}`}
-                >
-                  <div className="font-semibold">Self-hosted LTX 2.5</div>
-                  <div className="text-xs opacity-70">RTX Pro 6000 · 96GB · 6006</div>
-                </button>
-              </div>
-              <p className="mt-2 text-xs text-zinc-500">
-                {videoProvider === "ltxgpu"
-                  ? usage?.ltxgpuConfigured
-                    ? "Self-hosted LTX 2.5 on JarvisLabs (ensure instance is Running; check /health)."
-                    : "Self-hosted selected but JARVISLABS_VIDEO_URL is not set — set it in .env.local."
-                  : videoProvider === "novai"
-                    ? "NovAI (free) — switch anytime before Approve."
-                    : "Pixazo ltx-video (paid) — switch anytime before Approve."}
-              </p>
-            </div>
-            <ParamPanel params={params} onChange={setParams} />
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setStep("review");
-                requestPlan();
-              }}
-              className="mt-6 w-full rounded-xl bg-violet-600 py-3 font-semibold text-white hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto sm:px-10"
-            >
-              {busy ? "Directing…" : "Create shot plan ✨"}
-            </button>
-          </section>
+              <ArrowLeft data-icon="inline-start" />
+              Back
+            </Button>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Clapperboard className="size-4 text-primary" />
+                  Describe the reel you want
+                </CardTitle>
+                <CardDescription>The director AI will propose a shot-by-shot plan for your approval.</CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-6">
+                <div className="flex flex-col gap-3">
+                  <p className="text-sm font-medium">Video provider</p>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <button
+                      type="button"
+                      onClick={() => setVideoProvider("novai")}
+                      className={`rounded-lg border p-3 text-left transition-colors ${
+                        videoProvider === "novai"
+                          ? "border-primary bg-primary/10"
+                          : "border-border bg-card hover:border-primary/50"
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">NovAI CogVideoX-Flash</div>
+                      <div className="text-xs text-muted-foreground">Free · 5s · 720p</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVideoProvider("pixazo")}
+                      className={`rounded-lg border p-3 text-left transition-colors ${
+                        videoProvider === "pixazo"
+                          ? "border-primary bg-primary/10"
+                          : "border-border bg-card hover:border-primary/50"
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">Pixazo LTX-Video</div>
+                      <div className="text-xs text-muted-foreground">ltx-video · 9:16</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVideoProvider("ltxgpu")}
+                      className={`rounded-lg border p-3 text-left transition-colors ${
+                        videoProvider === "ltxgpu"
+                          ? "border-primary bg-primary/10"
+                          : "border-border bg-card hover:border-primary/50"
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">Self-hosted LTX 2.5</div>
+                      <div className="text-xs text-muted-foreground">RTX Pro 6000 · 96GB · 6006</div>
+                    </button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {videoProvider === "ltxgpu"
+                      ? usage?.ltxgpuConfigured
+                        ? "Self-hosted LTX 2.5 on JarvisLabs (ensure instance is Running; check /health)."
+                        : "Self-hosted selected but JARVISLABS_VIDEO_URL is not set — set it in .env.local."
+                      : videoProvider === "novai"
+                        ? "NovAI (free) — switch anytime before Approve."
+                        : "Pixazo ltx-video (paid) — switch anytime before Approve."}
+                  </p>
+                </div>
+
+                <Separator />
+
+                <ParamPanel params={params} onChange={setParams} />
+
+                <div className="flex">
+                  <Button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setStep("review");
+                      requestPlan();
+                    }}
+                    className="w-full sm:w-auto"
+                  >
+                    {busy && <Spinner data-icon="inline-start" />}
+                    {busy ? "Directing…" : "Create shot plan ✨"}
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          </div>
         )}
 
         {step === "review" && (
-          <section aria-label="Review plan">
+          <div className="flex flex-col gap-4">
             {busy && !plan && (
-              <div className="flex flex-col items-center gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-16 text-center">
-                <Sparkles className="h-8 w-8 animate-pulse text-violet-300" />
-                <p className="font-medium text-zinc-200">
-                  Your AI director is storyboarding…
-                </p>
-                <p className="text-sm text-zinc-500">
-                  Analyzing product images and writing shot prompts
-                </p>
-              </div>
+              <Card>
+                <CardContent className="flex flex-col items-center gap-4 p-10 text-center sm:p-12">
+                  <Spinner className="size-8 text-primary" />
+                  <div className="flex flex-col gap-1">
+                    <p className="font-medium">Your AI director is storyboarding…</p>
+                    <p className="text-sm text-muted-foreground">
+                      Analyzing product images and writing shot prompts
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
             )}
             {plan && (
               <>
                 {busy && (
-                  <p className="mb-4 animate-pulse text-sm text-violet-300">
+                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Spinner className="size-3.5" />
                     Reworking the plan in a different style…
-                  </p>
+                  </div>
                 )}
                 <ShotTimeline
                   plan={plan}
@@ -448,21 +636,27 @@ export default function Home() {
                 />
               </>
             )}
-          </section>
+          </div>
         )}
 
-        {step === "generating" && (
-          <ProgressView shots={shotStatuses} overall={overall} />
-        )}
+        {step === "generating" && <ProgressView shots={shotStatuses} overall={overall} />}
 
         {step === "result" && reelUrl && <ReelResult reelUrl={reelUrl} onRestart={restart} />}
       </main>
 
-      <footer className="pb-10 text-center text-xs text-zinc-600">
+      <GpuWakeModal
+        open={wakeOpen}
+        phase={wakePhase}
+        status={wakeStatus}
+        error={wakeError}
+        onContinueAnyway={handleWakeContinueAnyway}
+        onRetry={handleWakeRetry}
+        onClose={handleWakeClose}
+      />
+
+      <footer className="pb-10 text-center text-xs text-muted-foreground">
         ReelForge POC · Gemma director + LTX video gen ·{" "}
-        {usage?.mockVideo === false
-          ? "live mode"
-          : "mock mode: no video API calls are spent"}
+        {usage?.mockVideo === false ? "live mode" : "mock mode: no video API calls are spent"}
       </footer>
     </div>
   );
