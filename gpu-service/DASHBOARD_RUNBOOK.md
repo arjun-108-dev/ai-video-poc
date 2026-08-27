@@ -25,12 +25,33 @@ You can also just rely on the startup script below — it handles the copy.
 
 ## 2) Create a startup script
 
+The full bootstrap is split into modules (the monolithic script exceeds the
+startup-script size limit):
+
+- `gpu-service/bootstrap.sh` — tiny **orchestrator**, this is what you paste into the dashboard.
+- `gpu-service/bootstrap/00-common.sh`, `10-python.sh`, `20-weights.sh`, `30-service.sh` — stages that live **on the instance** at `~/ltx-scripts`.
+
 Dashboard > **Scripts** (or **Startup Scripts**) > **Add / Create**:
 
 - **Name:** `ltx-2.5-bootstrap`
 - **Content:** paste the entire contents of `gpu-service/bootstrap.sh` from this repo verbatim.
   - Do NOT wrap it in extra quotes. The file already starts with `#!/usr/bin/env bash`.
 - Save. Note the script ID/name.
+
+### One-time: copy the stage modules to the instance
+
+After the instance is Running (any first boot works), push the modules once —
+`$HOME` persists across pause/resume, so this never needs repeating:
+
+```
+scp -r gpu-service/bootstrap/* root@<vm-ip>:/home/ltx-scripts/
+# or via jl:
+jl upload <machine_id> ./gpu-service/bootstrap /home/ltx-scripts
+```
+
+If `~/ltx-scripts` is missing at launch, the orchestrator fails fast with a
+message telling you to run the scp above. Legacy monolithic version kept for
+reference: `gpu-service/bootstrap-legacy.sh`.
 
 ## 3) Create the instance
 
@@ -48,7 +69,7 @@ Dashboard > **Instances / Create**:
 
 > No `http_ports` needed — port **6006** is the default proxied API port. The dashboard's **API** button appears automatically once `uvicorn` is listening on 6006.
 
-If the form does not expose env vars directly, add them as the first lines of the startup script (uncommented):
+If the form does not expose env vars directly, add them to `~/.ltx-env` on the VM (persists across resume) instead of the startup script:
 ```
 export HF_TOKEN="hf_..."
 export JL_API_KEY="..."
@@ -149,7 +170,8 @@ Well within a 2–2.5 hr credit budget; remaining credits cover tomorrow's demo 
 
 ## Troubleshooting
 
-- `HF_TOKEN is not set` in bootstrap.log → env var not injected; add `export HF_TOKEN=...` to top of the startup script and resume.
+- `HF_TOKEN is not set` in bootstrap.log → env var not injected; add `export HF_TOKEN=...` to `~/.ltx-env` on the VM (or dashboard env vars) and resume.
+- `FATAL: ~/ltx-scripts/<stage>.sh not found` → stage modules weren't copied to the VM; run the one-time scp/jl upload from section 2.
 - `model_error` in `/health` → usually a gated-repo 401; verify both LTX repos are accepted and token is read-scoped.
 - `CUDA out of memory` during a batch → expected at the OOM rung; back off: reduce `MAX_BATCH` env and resume; the report marks the max viable batch.
 - API button not appearing → check `ps aux | grep uvicorn` in JupyterLab terminal; if not running, `cat ~/service.log`; ensure bootstrap completed.
